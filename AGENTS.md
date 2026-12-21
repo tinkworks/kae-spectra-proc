@@ -7,20 +7,29 @@ The process table for macOS and Linux: pid, parent, process group, user, start t
 - Work on a branch and open a pull request. Never push to `main`.
 - A check answers in under a second. Work grows with the change or the named target, never with the
   size of the repository.
-- Never report success for work that didn't happen: no match, no input or an unreadable file is an
-  error with its own exit code.
+- Never report success for work that didn't happen: a list that can't be read or a file of an unexpected
+  shape is an `Error`, never a short table. Only a process that exits mid-read, or whose files are
+  refused, is left out (README).
 - A new dependency needs a reason: `default-features = false`, only the features used, one version
   of every crate (`deny.toml`).
-- No `unsafe`.
-- Unit tests live in the module. `tests/cli.rs` runs the built binary. Tests write only under
-  `CARGO_TARGET_TMPDIR`.
+- `unsafe` only in `src/sys.rs`, the FFI, each block with a `SAFETY:` comment; the crate denies it
+  everywhere else.
+- What the kernel gives is read with checked math (`#![deny(clippy::arithmetic_side_effects)]`) by
+  pure parsers that compile and are tested on every platform: `src/procfs.rs`, `src/kinfo.rs`,
+  `src/convert.rs`. Only the glue is gated by `target_os`.
+- Unit tests live in the module; `src/live.rs` reads this host's table and checks it against libc and
+  children it starts. Tests write only under `CARGO_TARGET_TMPDIR` and leave no process behind.
 - A number in the README names the machine, the date and the command that reproduces it.
 
 ## Validate
 
 ```bash
 cargo fmt --check && cargo lint && cargo t
+cargo clippy --all-targets --target x86_64-unknown-linux-gnu -- -D warnings  # on a Mac: the Linux glue
 ```
+
+CI runs on Linux only and lints the macOS glue with `--target aarch64-apple-darwin`; the live tests on
+macOS run where a change to `src/darwin.rs`, `src/sys.rs` or `src/kinfo.rs` is made, on a Mac.
 
 CI also runs `cargo deny`, repo-rules (`repo-rules.toml`), lock-rules, `cargo shear`, actionlint, zizmor,
 shellcheck and typos. `ci` is the one check to require. `ci/tools.txt` and `ci/tools.sha256` pin repo-rules and
@@ -36,4 +45,10 @@ until you find the one that broke it, then fix forward:
 gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 ```
 
+## Map
+
+- `src/lib.rs`: `Process`, `snapshot`, `process`; `src/tree.rs`: `children`, `descendants`, `group`.
+- `src/darwin.rs`, `src/linux.rs`: the table on each platform; `src/sys.rs`: the system calls.
+- `src/kinfo.rs`, `src/procfs.rs`, `src/convert.rs`: parsers and units.
+- `examples/snapshot_cost.rs`: what a snapshot costs (README).
 - `mek/pull-request.js`: what [mek](https://github.com/tinkworks/mek) checks on a pull request, beside `ci.yml`.

@@ -3,3 +3,4 @@ locale = "en-us"
 
 [default.extend-words]
 mek = "mek" # tinkworks/mek
+numer = "numer" # mach_timebase_info's field

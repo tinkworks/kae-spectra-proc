@@ -248,6 +248,8 @@ mod tests {
     fn a_pid_reused_between_the_reads_is_read_as_its_new_process() {
         let not_live = Err(NoTask::NotLive);
         assert_eq!(settled(alive(7, 100), &[not_live, Ok(2)], &[Some(alive(7, 200))]), Settled::Read(2));
+        let same_second = Row { start_usec: 1, ..alive(7, 100) };
+        assert_eq!(settled(alive(7, 100), &[not_live, Ok(2)], &[Some(same_second)]), Settled::Read(2));
         assert_eq!(
             settled(alive(7, 100), &[not_live, Err(NoTask::Refused)], &[Some(alive(7, 200))]),
             Settled::RecordOnly(alive(7, 200), Reading::Refused)

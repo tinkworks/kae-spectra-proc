@@ -145,7 +145,8 @@ pub(crate) fn exists(pid: u32) -> bool {
     let Some(pid) = i32::try_from(pid).ok().filter(|&pid| pid > 0) else { return false };
     // SAFETY: kill takes any pid and signal number; signal 0 only checks, and `pid` names no group.
     let rc = unsafe { libc::kill(pid, 0) };
-    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    // Any other error than ESRCH, such as a security module's EACCES, is about a process that is there.
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 /// The calling process as libc sees it, for the live tests to compare with.

@@ -144,14 +144,18 @@ fn a_child_and_its_child_are_descendants_and_one_group() {
 
 #[test]
 fn a_zombie_says_so_until_it_is_reaped() {
-    let mut child = Command::new("/bin/sh").args(["-c", "exit 0"]).spawn().expect("start /bin/sh");
+    let mut child = Command::new("/bin/sh").args(["-c", "read line"]).stdin(Stdio::piped()).spawn().expect("start /bin/sh");
     let pid = child.id();
+    let running = process(pid).unwrap().expect("it waits for a line");
+    assert_eq!(running.reading, Reading::Full);
+    drop(child.stdin.take());
     // It can't leave the table before `wait` below, so it becomes a zombie and stays one.
     let zombie = until("the child's exit", Duration::from_secs(10), || {
         let p = process(pid).unwrap().expect("not reaped yet");
         (p.reading == Reading::Zombie).then_some(p)
     });
-    assert_eq!((zombie.pid, zombie.ppid), (pid, std::process::id()));
+    // On macOS the task info gave the first start time and the record this one.
+    assert_eq!((zombie.pid, zombie.ppid, zombie.start_time), (pid, std::process::id(), running.start_time));
     if cfg!(target_os = "macos") {
         assert_eq!((zombie.cpu_time, zombie.rss_bytes), (None, None));
     } else {
@@ -159,6 +163,11 @@ fn a_zombie_says_so_until_it_is_reaped() {
     }
     let table = snapshot().unwrap();
     assert_eq!(table.iter().find(|p| p.pid == pid).map(|p| p.reading), Some(Reading::Zombie));
+    // Later too, when it is marked a zombie and no longer only on the way there.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(20) {
+        assert_eq!(process(pid).unwrap().map(|p| p.reading), Some(Reading::Zombie));
+    }
     child.wait().unwrap();
     let gone = process(pid).unwrap();
     assert!(gone.as_ref().is_none_or(|p| p.start_time != zombie.start_time), "{gone:?}");

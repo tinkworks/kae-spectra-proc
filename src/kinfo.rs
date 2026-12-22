@@ -5,6 +5,8 @@
 //! (Apple M3 Max), the same for `arm64` and `x86_64`: a stable ABI, the one `ps` reads.
 #![deny(clippy::arithmetic_side_effects)]
 
+use crate::Reading;
+
 /// `sizeof(struct kinfo_proc)`.
 pub(crate) const SIZE: usize = 648;
 const START_SEC: usize = 0; // kp_proc.p_starttime.tv_sec, i64
@@ -47,6 +49,76 @@ pub(crate) fn parse(buf: &[u8]) -> Result<Vec<Row>, &'static str> {
         }
     }
     Ok(rows)
+}
+
+/// The one record of `buf`, the answer for `pid` (`kern.proc.pid`), or `None` if there is none.
+pub(crate) fn one(buf: &[u8], pid: u32) -> Result<Option<Row>, &'static str> {
+    let mut rows = parse(buf)?.into_iter();
+    match (rows.next(), rows.next()) {
+        (None, _) => Ok(None),
+        (Some(row), None) if row.pid == pid => Ok(Some(row)),
+        _ => Err("kern.proc.pid gave another process than the one asked for"),
+    }
+}
+
+/// Why `proc_pidinfo` gave no task info.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoTask {
+    /// Not for this caller.
+    Refused,
+    /// No live process has the pid: it is a zombie or gone.
+    NotLive,
+    /// Anything else, such as fewer bytes than asked for.
+    Other,
+}
+
+impl NoTask {
+    pub(crate) fn from_errno(errno: Option<i32>) -> Self {
+        match errno {
+            Some(libc::EPERM | libc::EACCES) => Self::Refused,
+            Some(libc::ESRCH) => Self::NotLive,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// What a record and the task info say together.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Settled<T> {
+    /// The task info, which has every field of the process that has the pid now.
+    Read(T),
+    /// The record only, and why.
+    RecordOnly(Row, Reading),
+    /// The process exited and was reaped.
+    Gone,
+}
+
+/// Asks for the task info of the process `row` names. A process can exit, and its pid be reused,
+/// between the two reads: when no live process has the pid, `again` reads the record once more.
+pub(crate) fn settle<T, E>(
+    mut row: Row,
+    mut task: impl FnMut(u32) -> Result<T, NoTask>,
+    mut again: impl FnMut(u32) -> Result<Option<Row>, E>,
+) -> Result<Settled<T>, E> {
+    // More than one round only when the pid was reused in between.
+    for _ in 0..3 {
+        if row.zombie {
+            return Ok(Settled::RecordOnly(row, Reading::Zombie));
+        }
+        match task(row.pid) {
+            Ok(task) => return Ok(Settled::Read(task)),
+            Err(NoTask::Refused) => return Ok(Settled::RecordOnly(row, Reading::Refused)),
+            Err(NoTask::Other) => return Ok(Settled::RecordOnly(row, Reading::Unavailable)),
+            Err(NoTask::NotLive) => {}
+        }
+        let Some(now) = again(row.pid)? else { return Ok(Settled::Gone) };
+        if (now.start_sec, now.start_usec) == (row.start_sec, row.start_usec) {
+            // The same process, not live any more: a zombie, or on the way there.
+            return Ok(Settled::RecordOnly(now, Reading::Zombie));
+        }
+        row = now;
+    }
+    Ok(Settled::Gone)
 }
 
 fn row(rec: &[u8]) -> Option<Row> {
@@ -125,6 +197,79 @@ mod tests {
         let mut full = record(3, 1, 3, 0, (1, 0), b"", 2);
         full[COMM..COMM + COMM_LEN].fill(b'x');
         assert_eq!(parse(&full).unwrap()[0].comm, "x".repeat(COMM_LEN));
+    }
+
+    #[test]
+    fn one_record_is_the_process_asked_for_or_an_error() {
+        let buf = record(7, 1, 7, 501, (9, 1), b"sh", 2);
+        assert_eq!(one(&buf, 7).unwrap().map(|r| r.pid), Some(7));
+        assert_eq!(one(&[], 7).unwrap(), None);
+        assert!(one(&buf, 8).is_err(), "another pid");
+        assert!(one(&[buf.clone(), buf.clone()].concat(), 7).is_err(), "two records");
+        assert!(one(&buf[..SIZE - 8], 7).is_err(), "a kernel that wrote less than a record");
+    }
+
+    fn alive(pid: i32, start: i64) -> Row {
+        parse(&record(pid, 1, pid, 501, (start, 0), b"sh", 2)).unwrap().remove(0)
+    }
+
+    fn dead(pid: i32, start: i64) -> Row {
+        Row { zombie: true, ..alive(pid, start) }
+    }
+
+    /// `settle` with the answers of each call in turn; an unexpected call panics.
+    fn settled(row: Row, tasks: &[Result<u8, NoTask>], records: &[Option<Row>]) -> Settled<u8> {
+        let (mut tasks, mut records) = (tasks.iter(), records.iter());
+        let got = settle(row, |_| *tasks.next().expect("a task read"), |_| Ok::<_, ()>(records.next().expect("a record read").clone()));
+        assert_eq!((tasks.len(), records.len()), (0, 0), "every answer was asked for");
+        got.unwrap()
+    }
+
+    #[test]
+    fn each_way_to_have_no_task_info_has_its_own_answer() {
+        let row = alive(7, 100);
+        let only = Settled::RecordOnly;
+        assert_eq!(settled(row.clone(), &[Ok(1)], &[]), Settled::Read(1));
+        assert_eq!(settled(dead(7, 100), &[], &[]), only(dead(7, 100), Reading::Zombie));
+        assert_eq!(settled(row.clone(), &[Err(NoTask::Refused)], &[]), only(row.clone(), Reading::Refused));
+        assert_eq!(settled(row.clone(), &[Err(NoTask::Other)], &[]), only(row, Reading::Unavailable));
+    }
+
+    #[test]
+    fn a_process_that_exits_between_the_reads_is_gone_or_a_zombie() {
+        let not_live = [Err(NoTask::NotLive)];
+        assert_eq!(settled(alive(7, 100), &not_live, &[None]), Settled::Gone);
+        assert_eq!(settled(alive(7, 100), &not_live, &[Some(dead(7, 100))]), Settled::RecordOnly(dead(7, 100), Reading::Zombie));
+        // Exiting, and not marked a zombie yet.
+        assert_eq!(settled(alive(7, 100), &not_live, &[Some(alive(7, 100))]), Settled::RecordOnly(alive(7, 100), Reading::Zombie));
+    }
+
+    #[test]
+    fn a_pid_reused_between_the_reads_is_read_as_its_new_process() {
+        let not_live = Err(NoTask::NotLive);
+        assert_eq!(settled(alive(7, 100), &[not_live, Ok(2)], &[Some(alive(7, 200))]), Settled::Read(2));
+        let same_second = Row { start_usec: 1, ..alive(7, 100) };
+        assert_eq!(settled(alive(7, 100), &[not_live, Ok(2)], &[Some(same_second)]), Settled::Read(2));
+        assert_eq!(
+            settled(alive(7, 100), &[not_live, Err(NoTask::Refused)], &[Some(alive(7, 200))]),
+            Settled::RecordOnly(alive(7, 200), Reading::Refused)
+        );
+        // Reused again and again: it stops.
+        let records = [Some(alive(7, 200)), Some(alive(7, 300)), Some(alive(7, 400))];
+        assert_eq!(settled(alive(7, 100), &[not_live; 3], &records), Settled::Gone);
+    }
+
+    #[test]
+    fn a_failed_second_read_is_an_error() {
+        assert_eq!(settle(alive(7, 100), |_| Err::<u8, _>(NoTask::NotLive), |_| Err("sysctl")), Err("sysctl"));
+    }
+
+    #[test]
+    fn an_errno_names_the_reason() {
+        assert_eq!(NoTask::from_errno(Some(libc::EPERM)), NoTask::Refused);
+        assert_eq!(NoTask::from_errno(Some(libc::ESRCH)), NoTask::NotLive);
+        assert_eq!(NoTask::from_errno(Some(libc::ENOMEM)), NoTask::Other);
+        assert_eq!(NoTask::from_errno(None), NoTask::Other);
     }
 
     #[test]

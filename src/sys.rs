@@ -14,15 +14,32 @@ mod darwin {
     use std::mem::{MaybeUninit, size_of};
     use std::sync::OnceLock;
 
+    use crate::kinfo::{self, NoTask};
+
+    // PROC_PIDTASKALLINFO_SIZE of <sys/proc_info.h>, measured with `sizeof` on 2026-12-22, macOS 26.6.2, arm64.
+    const _: () = assert!(size_of::<libc::proc_taskallinfo>() == 232);
+
     /// The `struct kinfo_proc` records of every process (`sysctl kern.proc.all`), as bytes for
     /// src/kinfo.rs to read: what `ps` reads, and not refused for other users' processes.
     pub(crate) fn kinfo_all() -> io::Result<Vec<u8>> {
         sysctl_bytes(&mut [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL, 0])
     }
 
-    /// The `struct kinfo_proc` of `pid` (`sysctl kern.proc.pid.<pid>`): empty if there is none.
+    /// The `struct kinfo_proc` of `pid` (`sysctl kern.proc.pid.<pid>`), as the bytes the kernel says it
+    /// wrote: none if there is no such process. A record larger than `kinfo::SIZE` is an error (`ENOMEM`).
     pub(crate) fn kinfo_pid(pid: c_int) -> io::Result<Vec<u8>> {
-        sysctl_bytes(&mut [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid])
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+        let mut buf = vec![0_u8; kinfo::SIZE];
+        let mut len: libc::size_t = buf.len();
+        // SAFETY: `mib` holds the 4 valid ints it is said to; `buf` has `len` writable bytes and `len`
+        // says so; the kernel writes at most that and sets `len` to what it wrote; nothing is set (null
+        // new value, size 0).
+        let rc = unsafe { libc::sysctl(mib.as_mut_ptr(), 4, buf.as_mut_ptr().cast::<c_void>(), &raw mut len, std::ptr::null_mut(), 0) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        buf.truncate(len);
+        Ok(buf)
     }
 
     /// The value of a sysctl whose size changes between calls: asks the size, then reads with room
@@ -37,8 +54,8 @@ mod darwin {
             if rc != 0 {
                 return Err(io::Error::last_os_error());
             }
-            // Room for 64 more records of 648 bytes, the processes that start between the calls.
-            len = len.saturating_add(64 * 648);
+            // Room for 64 more records, the processes that start between the calls.
+            len = len.saturating_add(64 * kinfo::SIZE);
             let mut buf = vec![0_u8; len];
             // SAFETY: `buf` has `len` writable bytes and `len` says so; the kernel writes at most that
             // and sets `len` to what it wrote.
@@ -56,20 +73,23 @@ mod darwin {
         Err(io::Error::other("the process list kept growing faster than it was read"))
     }
 
-    /// The task and BSD info of `pid` (`PROC_PIDTASKALLINFO`), or `None` when it is refused (another
-    /// user's process, unless running as root), the process is a zombie, or it is gone.
-    pub(crate) fn task_all_info(pid: c_int) -> Option<Box<libc::proc_taskallinfo>> {
-        let size = c_int::try_from(size_of::<libc::proc_taskallinfo>()).ok()?;
+    /// The task and BSD info of `pid` (`PROC_PIDTASKALLINFO`), or why there is none: it is refused
+    /// (another user's process, unless running as root), or the process is a zombie or gone.
+    pub(crate) fn task_all_info(pid: c_int) -> Result<Box<libc::proc_taskallinfo>, NoTask> {
+        let size = c_int::try_from(size_of::<libc::proc_taskallinfo>()).map_err(|_| NoTask::Other)?;
         let mut info = Box::new(MaybeUninit::<libc::proc_taskallinfo>::zeroed());
         // SAFETY: `info` is a zeroed, writable `proc_taskallinfo` of `size` bytes, the struct
         // PROC_PIDTASKALLINFO fills, and the kernel writes at most `size` bytes.
         let n = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTASKALLINFO, 0, info.as_mut_ptr().cast::<c_void>(), size) };
+        if n <= 0 {
+            return Err(NoTask::from_errno(io::Error::last_os_error().raw_os_error()));
+        }
         if n != size {
-            return None;
+            return Err(NoTask::Other);
         }
         // SAFETY: the kernel filled all `size` bytes; the struct is integers and arrays of them, for
         // which any bit pattern is valid.
-        Some(unsafe { info.assume_init() })
+        Ok(unsafe { info.assume_init() })
     }
 
     /// `mach_timebase_info_data_t`. libc deprecates its own copy for the `mach2` crate.
@@ -117,6 +137,16 @@ mod linux {
         static PAGE: OnceLock<Option<u64>> = OnceLock::new();
         *PAGE.get_or_init(|| sysconf(libc::_SC_PAGESIZE))
     }
+}
+
+/// Whether a process has `pid`, the caller's to signal or not: `kill` with signal 0, which sends none.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn exists(pid: u32) -> bool {
+    let Some(pid) = i32::try_from(pid).ok().filter(|&pid| pid > 0) else { return false };
+    // SAFETY: kill takes any pid and signal number; signal 0 only checks, and `pid` names no group.
+    let rc = unsafe { libc::kill(pid, 0) };
+    // Any other error than ESRCH, such as a security module's EACCES, is about a process that is there.
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 /// The calling process as libc sees it, for the live tests to compare with.

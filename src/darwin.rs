@@ -5,65 +5,90 @@ use std::ffi::c_char;
 use std::io;
 use std::time::Duration;
 
-use crate::kinfo::{self, Row};
-use crate::{Error, Process, convert, sys};
+use crate::kinfo::{self, NoTask, Row, Settled};
+use crate::{Error, Process, Reading, convert, sys};
 
 pub(crate) fn snapshot() -> Result<Vec<Process>, Error> {
     let timebase = sys::timebase();
-    let mut rows = rows(&sys::kinfo_all().map_err(Error::List)?)?;
+    let mut rows = kinfo::parse(&sys::kinfo_all().map_err(Error::List)?).map_err(bad_record)?;
     rows.sort_unstable_by_key(|r| r.pid);
     rows.dedup_by_key(|r| r.pid);
-    Ok(rows.into_iter().filter_map(|row| read(row, timebase)).collect())
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.extend(read(row, timebase)?);
+    }
+    Ok(out)
 }
 
 pub(crate) fn process(pid: u32) -> Result<Option<Process>, Error> {
-    // pid 0 is the kernel's task, which `snapshot` leaves out too.
-    let Ok(pid) = i32::try_from(pid) else { return Ok(None) };
-    if pid <= 0 {
-        return Ok(None);
+    // The task info has every field and costs far less than the record (README), which is read only for
+    // a process that macOS gives no task info for.
+    if let Ok(all) = task(pid) {
+        return Ok(Some(full(&all, sys::timebase())));
     }
-    let rows = rows(&sys::kinfo_pid(pid).map_err(Error::List)?)?;
-    Ok(rows.into_iter().next().and_then(|row| read(row, sys::timebase())))
+    match record(pid)? {
+        Some(row) => read(row, sys::timebase()),
+        None => Ok(None),
+    }
 }
 
-fn rows(buf: &[u8]) -> Result<Vec<Row>, Error> {
-    kinfo::parse(buf).map_err(|reason| Error::List(io::Error::new(io::ErrorKind::InvalidData, reason)))
+/// The record of `pid`; `None` for pid 0, the kernel's task, which `snapshot` leaves out too.
+fn record(pid: u32) -> Result<Option<Row>, Error> {
+    let Some(id) = i32::try_from(pid).ok().filter(|&id| id > 0) else { return Ok(None) };
+    kinfo::one(&sys::kinfo_pid(id).map_err(Error::List)?, pid).map_err(bad_record)
 }
 
-/// The process `row` names, with its task info when macOS gives it; `None` when the pid now names
-/// another process (it exited and the pid was reused between the two reads).
-fn read(row: Row, timebase: Option<(u32, u32)>) -> Option<Process> {
-    let start_time = Duration::from_secs(row.start_sec).saturating_add(Duration::from_micros(u64::from(row.start_usec)));
-    let all = if row.zombie { None } else { i32::try_from(row.pid).ok().and_then(sys::task_all_info) };
-    let Some(all) = all else {
-        return Some(Process {
+fn bad_record(reason: &'static str) -> Error {
+    Error::List(io::Error::new(io::ErrorKind::InvalidData, reason))
+}
+
+/// The task info of `pid`, or why there is none.
+fn task(pid: u32) -> Result<Box<libc::proc_taskallinfo>, NoTask> {
+    // 0 is the kernel's task; one past `i32::MAX` is no pid.
+    let id = i32::try_from(pid).ok().filter(|&id| id > 0).ok_or(NoTask::NotLive)?;
+    let all = sys::task_all_info(id)?;
+    if all.pbsd.pbi_pid == pid { Ok(all) } else { Err(NoTask::Other) }
+}
+
+/// The process `row` names, with its task info when macOS gives it; `None` when it is gone.
+fn read(row: Row, timebase: Option<(u32, u32)>) -> Result<Option<Process>, Error> {
+    Ok(match kinfo::settle(row, task, record)? {
+        Settled::Gone => None,
+        Settled::Read(all) => Some(full(&all, timebase)),
+        Settled::RecordOnly(row, reading) => Some(Process {
             pid: row.pid,
             ppid: row.ppid,
             pgid: row.pgid,
             uid: row.uid,
-            start_time,
+            start_time: since_epoch(row.start_sec, u64::from(row.start_usec)),
             cpu_time: None,
             rss_bytes: None,
+            reading,
             command: row.comm,
-        });
-    };
+        }),
+    })
+}
+
+fn since_epoch(sec: u64, usec: u64) -> Duration {
+    Duration::from_secs(sec).saturating_add(Duration::from_micros(usec))
+}
+
+/// The process `all` describes: every field from the one call, so all of one process.
+fn full(all: &libc::proc_taskallinfo, timebase: Option<(u32, u32)>) -> Process {
     let (bsd, task) = (&all.pbsd, &all.ptinfo);
-    let started = Duration::from_secs(bsd.pbi_start_tvsec).saturating_add(Duration::from_micros(bsd.pbi_start_tvusec));
-    if bsd.pbi_pid != row.pid || started != start_time {
-        return None;
-    }
     let cpu_time =
         timebase.and_then(|(numer, denom)| convert::mach_ticks(task.pti_total_user.checked_add(task.pti_total_system)?, numer, denom));
-    Some(Process {
+    Process {
         pid: bsd.pbi_pid,
         ppid: bsd.pbi_ppid,
         pgid: bsd.pbi_pgid,
         uid: bsd.pbi_ruid,
-        start_time,
+        start_time: since_epoch(bsd.pbi_start_tvsec, bsd.pbi_start_tvusec),
         cpu_time,
         rss_bytes: Some(task.pti_resident_size),
+        reading: if cpu_time.is_some() { Reading::Full } else { Reading::Unavailable },
         command: short_name(&bsd.pbi_name, &bsd.pbi_comm),
-    })
+    }
 }
 
 /// `name` up to its first NUL, or `comm` when `name` is empty.
@@ -82,6 +107,15 @@ mod tests {
         let mut v: Vec<c_char> = s.iter().map(|&b| b.cast_signed()).collect();
         v.resize(len, 0);
         v
+    }
+
+    #[test]
+    fn a_cpu_time_that_cannot_be_converted_is_unavailable() {
+        let all = sys::task_all_info(i32::try_from(std::process::id()).unwrap()).unwrap();
+        let p = full(&all, None);
+        assert_eq!((p.cpu_time, p.reading), (None, Reading::Unavailable));
+        assert!(p.rss_bytes.is_some());
+        assert_eq!(full(&all, Some((1, 1))).reading, Reading::Full);
     }
 
     #[test]

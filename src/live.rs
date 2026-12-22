@@ -1,12 +1,14 @@
 //! Live tests: the table read on this host, checked against what libc says about this process and
 //! against children it starts.
 
+use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use crate::sys::own;
-use crate::{Process, children, descendants, group, process, snapshot};
+use crate::sys::{exists, own};
+use crate::{Process, Reading, children, descendants, group, process, snapshot};
 
 /// Calls `f` until it gives a value, yielding between tries; panics after `cap`.
 fn until<T>(what: &str, cap: Duration, mut f: impl FnMut() -> Option<T>) -> T {
@@ -35,6 +37,7 @@ fn finds_itself_with_the_ids_libc_gives() {
     assert_eq!(me.uid, own::uid());
     assert!(me.rss_bytes.unwrap() > 0);
     assert!(me.cpu_time.is_some());
+    assert_eq!(me.reading, Reading::Full);
     let exe = std::env::current_exe().unwrap();
     let exe = exe.file_name().unwrap().to_string_lossy();
     assert!(!me.command.is_empty() && exe.starts_with(&me.command), "{:?} is a prefix of {exe:?}", me.command);
@@ -72,15 +75,38 @@ fn cpu_time_grows_with_work_and_matches_getrusage() {
     assert!((0.5..2.0).contains(&(ours / theirs)), "table said {ours} s, getrusage {theirs} s");
 }
 
-/// A shell in its own process group with a `sleep` below it, killed (the whole group) on drop.
+/// A shell in its own process group with a second shell below it, killed (the whole group) on drop.
+///
+/// The second one waits for a line on the first one's stdin, a pipe this process holds: if this process
+/// dies without the drop, the pipe closes and both shells end.
 struct Family {
     shell: Child,
+    /// The second shell's pid, as it said itself: by then it runs, and has started nothing.
+    inner: u32,
 }
 
 impl Family {
     fn start() -> Self {
-        let shell = Command::new("/bin/sh").args(["-c", "sleep 30 & wait"]).process_group(0).spawn().expect("start /bin/sh");
-        Self { shell }
+        // `<&3` because a shell gives a background command /dev/null as its stdin.
+        let script = "exec 3<&0; /bin/sh -c 'echo $$; read line <&3' & wait";
+        let shell = Command::new("/bin/sh")
+            .args(["-c", script])
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start /bin/sh");
+        // From here on a panic kills the group.
+        let mut family = Self { shell, inner: 0 };
+        let mut out = BufReader::new(family.shell.stdout.take().expect("stdout is a pipe"));
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let _ = tx.send(out.read_line(&mut line).map(|_| line));
+        });
+        let line = rx.recv_timeout(Duration::from_secs(10)).expect("the second shell says its pid in time").expect("read its pid");
+        family.inner = line.trim().parse().expect("a pid");
+        family
     }
 
     fn pid(&self) -> u32 {
@@ -98,26 +124,44 @@ impl Drop for Family {
 #[test]
 fn a_child_and_its_child_are_descendants_and_one_group() {
     let family = Family::start();
-    let shell = family.pid();
-    let (table, sleep) = until("the shell's sleep", Duration::from_secs(10), || {
-        let table = snapshot().unwrap();
-        let sleep = table.iter().find(|p| p.ppid == shell)?.clone();
-        Some((table, sleep))
-    });
-    let me = std::process::id();
-    let sh = table.iter().find(|p| p.pid == shell).unwrap();
+    let (me, shell) = (std::process::id(), family.pid());
+    let table = snapshot().unwrap();
+    let find = |pid: u32| table.iter().find(|p| p.pid == pid).unwrap();
+    let (sh, inner) = (find(shell), find(family.inner));
     assert_eq!((sh.ppid, sh.pgid, sh.uid), (me, shell, own::uid()));
-    assert_eq!((sleep.pgid, sleep.command.as_str()), (shell, "sleep"));
+    assert_eq!((inner.ppid, inner.pgid, inner.uid), (shell, shell, own::uid()));
     assert!(children(&table, me).iter().any(|p| p.pid == shell));
     let below: Vec<u32> = descendants(&table, me).iter().map(|p| p.pid).collect();
-    let (at_shell, at_sleep) = (below.iter().position(|&p| p == shell).unwrap(), below.iter().position(|&p| p == sleep.pid).unwrap());
-    assert!(at_shell < at_sleep, "nearest first: {below:?}");
+    let at = |pid: u32| below.iter().position(|&p| p == pid).unwrap();
+    assert!(at(shell) < at(inner.pid), "nearest first: {below:?}");
     let mut members: Vec<u32> = group(&table, shell).iter().map(|p| p.pid).collect();
     members.sort_unstable();
-    let mut expected = vec![shell, sleep.pid];
+    let mut expected = vec![shell, inner.pid];
     expected.sort_unstable();
     assert_eq!(members, expected);
-    assert_eq!(process(sleep.pid).unwrap().map(|p| p.start_time), Some(sleep.start_time));
+    assert_eq!(process(inner.pid).unwrap().map(|p| p.start_time), Some(inner.start_time));
+}
+
+#[test]
+fn a_zombie_says_so_until_it_is_reaped() {
+    let mut child = Command::new("/bin/sh").args(["-c", "exit 0"]).spawn().expect("start /bin/sh");
+    let pid = child.id();
+    // It can't leave the table before `wait` below, so it becomes a zombie and stays one.
+    let zombie = until("the child's exit", Duration::from_secs(10), || {
+        let p = process(pid).unwrap().expect("not reaped yet");
+        (p.reading == Reading::Zombie).then_some(p)
+    });
+    assert_eq!((zombie.pid, zombie.ppid), (pid, std::process::id()));
+    if cfg!(target_os = "macos") {
+        assert_eq!((zombie.cpu_time, zombie.rss_bytes), (None, None));
+    } else {
+        assert_eq!((zombie.cpu_time.is_some(), zombie.rss_bytes), (true, Some(0)));
+    }
+    let table = snapshot().unwrap();
+    assert_eq!(table.iter().find(|p| p.pid == pid).map(|p| p.reading), Some(Reading::Zombie));
+    child.wait().unwrap();
+    let gone = process(pid).unwrap();
+    assert!(gone.as_ref().is_none_or(|p| p.start_time != zombie.start_time), "{gone:?}");
 }
 
 #[test]
@@ -132,21 +176,56 @@ fn a_process_that_exited_is_none() {
 }
 
 #[test]
-fn no_process_has_pid_zero_or_the_largest_pid() {
+fn no_process_has_pid_zero_or_a_negative_pid() {
     assert_eq!(process(0).unwrap(), None);
-    assert_eq!(process(u32::MAX).unwrap(), None);
+    for negative in [-1_i32, -4242, i32::MIN] {
+        assert_eq!(process(negative.cast_unsigned()).unwrap(), None);
+        assert!(!exists(negative.cast_unsigned()));
+    }
+    assert_eq!(process(i32::MAX.cast_unsigned()).unwrap(), None);
+    assert!(!exists(0));
     assert!(snapshot().unwrap().iter().all(|p| p.pid != 0));
 }
 
+#[cfg(target_os = "macos")]
 #[test]
-fn other_users_processes_are_in_the_table() {
-    // pid 1 (launchd, init) is root's on both platforms; its task info is refused to others on macOS.
+fn other_users_processes_are_in_the_table_and_say_they_are_refused() {
+    // pid 1, launchd, is root's.
     let table = snapshot().unwrap();
     let init = table.iter().find(|p| p.pid == 1).expect("pid 1 is in the table");
     assert_eq!((init.ppid, init.uid), (0, 0));
     assert_ne!(init.command, "");
-    if cfg!(target_os = "macos") && own::uid() != 0 {
-        assert_eq!((init.cpu_time, init.rss_bytes), (None, None));
-    }
+    assert_eq!(init.reading, if own::uid() == 0 { Reading::Full } else { Reading::Refused });
+    assert_eq!(process(1).unwrap().map(|p| (p.start_time, p.reading)), Some((init.start_time, init.reading)));
+    assert!(exists(1), "whoever's it is");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pid_1_is_read_or_refused_as_its_files_are() {
+    let table = snapshot().unwrap();
+    let init = table.iter().find(|p| p.pid == 1);
+    assert!(exists(1), "whoever's it is");
+    let status = match std::fs::read_to_string("/proc/1/status") {
+        Ok(status) => status,
+        Err(e) => {
+            // `hidepid`.
+            assert!(init.is_none(), "{e}, but in the table: {init:?}");
+            assert!(matches!(process(1), Err(crate::Error::Refused { pid: 1 })), "{e}");
+            return;
+        }
+    };
+    // A container's pid 1 can be any user's.
+    let uid = status.lines().find_map(|l| l.strip_prefix("Uid:")).and_then(|l| l.split_whitespace().next()).expect("a Uid line");
+    let init = init.expect("pid 1 is in the table");
+    assert_eq!((init.ppid, init.uid.to_string().as_str()), (0, uid));
+    assert_ne!(init.command, "");
     assert_eq!(process(1).unwrap().map(|p| p.start_time), Some(init.start_time));
+}
+
+#[test]
+fn a_number_is_missing_only_with_a_reason() {
+    for p in snapshot().unwrap() {
+        assert!(p.reading != Reading::Full || (p.cpu_time.is_some() && p.rss_bytes.is_some()), "{p:?}");
+    }
 }

@@ -17,19 +17,30 @@ let job = kae_spectra_proc::group(&table, 4242);         // a process group
 ```
 
 A `Process` has `pid`, `ppid`, `pgid`, `uid` (real), `start_time`, `cpu_time` (user plus system),
-`rss_bytes` and `command` (the short name). `(pid, start_time)` names one process until the host
-reboots: pids are reused, the pair isn't.
+`rss_bytes`, `reading` (below) and `command` (the short name). `(pid, start_time)` names one process
+until the host reboots: pids are reused, the pair isn't.
 
 | | macOS | Linux |
 |---|---|---|
 | The list | `sysctl kern.proc.all` (`struct kinfo_proc`, what `ps` reads) | the numeric directories of `/proc` |
-| Per process | `proc_pidinfo(PROC_PIDTASKALLINFO)` | `/proc/<pid>/stat` and `status` |
+| Per process | `proc_pidinfo(PROC_PIDTASKALLINFO)`; `process(pid)` falls back to `sysctl kern.proc.pid` | `/proc/<pid>/stat` and `status` |
 | `start_time` from | the Unix epoch | the boot |
 | `cpu_time` | Mach ticks × `mach_timebase_info` (125/3 ns on Apple Silicon) | clock ticks ÷ `sysconf(_SC_CLK_TCK)` |
 | `command` | `pbi_name` (32 bytes), else `p_comm` (16) | `comm` (15) |
-| `cpu_time`, `rss_bytes` are `None` | for other users' processes unless root, and zombies | never |
 
-A process that exits while the table is read is left out, not an error; so is, on Linux, one that
+Where `cpu_time` or `rss_bytes` is `None`, `reading` says why:
+
+| | macOS | Linux |
+|---|---|---|
+| `Full` | both are there | both are there |
+| `Zombie`: exited or exiting, not reaped by its parent yet | both `None` | both are there (`rss_bytes` 0) |
+| `Refused`: runs, but not the caller's to read | both `None`: another user's process, unless the caller is root | never: see below |
+| `Unavailable`: no usable value, for another reason | `proc_pidinfo` failed otherwise, or a CPU time that can't be converted | `rss_bytes` is `None`: the main thread ended before the others |
+
+`process(pid)` gives `Ok(None)` for a process that is gone, for pid 0 and for a negative pid cast to `u32`. For
+a process that exists but whose files Linux refuses or hides (`hidepid`), it gives `Err(Error::Refused)`.
+
+A process that exits and is reaped while the table is read is left out, not an error; so is, on Linux, one that
 `hidepid` hides or whose files are refused. A snapshot is not atomic, so `descendants` stops at a loop
 a reused pid can make.
 
@@ -43,4 +54,8 @@ runs of 200 snapshots (0.674 to 0.690 ms):
 cargo run --release --example snapshot_cost 200
 ```
 
-Linux has not been measured yet.
+`process(pid)` costs **0.44 µs of CPU** where macOS gives the task info, and **11 µs** where it refuses it (pid 1,
+not as root), so for many processes take a snapshot. Medians of seven runs of 20,000 calls on
+2026-12-22 at 18:47 UTC, same Mac and macOS, 1-minute load about 16; the command above prints them too.
+
+Linux has not been measured yet; the same command prints it there.

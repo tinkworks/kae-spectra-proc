@@ -9,7 +9,8 @@ The process table for macOS and Linux: pid, parent, process group, user, start t
   size of the repository.
 - Never report success for work that didn't happen: a list that can't be read or a file of an unexpected
   shape is an `Error`, never a short table. Only a process that exits mid-read, or whose files are
-  refused, is left out (README).
+  refused, is left out of a snapshot (README). A number the system doesn't give is `None`, and `Process::reading`
+  says why.
 - A new dependency needs a reason: `default-features = false`, only the features used, one version
   of every crate (`deny.toml`).
 - `unsafe` only in `src/sys.rs`, the FFI, each block with a `SAFETY:` comment; the crate denies it
@@ -24,7 +25,7 @@ The process table for macOS and Linux: pid, parent, process group, user, start t
 ## Validate
 
 ```bash
-cargo fmt --check && cargo lint && cargo t
+cargo fmt --check && cargo lint && cargo t && cargo test --doc
 cargo clippy --all-targets --target x86_64-unknown-linux-gnu -- -D warnings  # on a Mac: the Linux glue
 ```
 
@@ -47,8 +48,8 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 
 ## Map
 
-- `src/lib.rs`: `Process`, `snapshot`, `process`; `src/tree.rs`: `children`, `descendants`, `group`.
+- `src/lib.rs`: `Process`, `Reading`, `snapshot`, `process`; `src/tree.rs`: `children`, `descendants`, `group`.
 - `src/darwin.rs`, `src/linux.rs`: the table on each platform; `src/sys.rs`: the system calls.
 - `src/kinfo.rs`, `src/procfs.rs`, `src/convert.rs`: parsers and units.
-- `examples/snapshot_cost.rs`: what a snapshot costs (README).
+- `examples/snapshot_cost.rs`: what a snapshot and one `process(pid)` cost (README).
 - `mek/pull-request.js`: what [mek](https://github.com/tinkworks/mek) checks on a pull request, beside `ci.yml`.

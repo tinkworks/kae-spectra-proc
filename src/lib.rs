@@ -13,8 +13,7 @@
 //! ```
 //!
 //! A snapshot is not atomic: processes start and exit while it is read. One that exits mid-read is
-//! left out, not an error. A field the system refuses for another user's process is `None` (see
-//! [`Process`]).
+//! left out, not an error. Where a number is `None`, [`Process::reading`] says why.
 
 mod convert;
 #[cfg(target_os = "macos")]
@@ -34,6 +33,26 @@ use std::time::Duration;
 
 pub use error::Error;
 pub use tree::{children, descendants, group};
+
+/// How much of a process the system gave, and so why [`Process::cpu_time`] or [`Process::rss_bytes`] is
+/// `None`. Where either is, this is not [`Reading::Full`]. A process that is gone has no `Process`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Reading {
+    /// Everything.
+    Full,
+    /// The process has exited, or is exiting, and stays in the table until its parent waits for it. On
+    /// macOS `cpu_time` and `rss_bytes` are `None`; on Linux they are there: its last CPU time, and 0 bytes.
+    Zombie,
+    /// It runs, but the system refuses the caller its `cpu_time` and `rss_bytes`: on macOS, for another
+    /// user's process unless the caller is root. Asking again gives the same while both keep their user.
+    /// Never on Linux: see [`Error::Refused`].
+    Refused,
+    /// It runs and nothing was refused, but the system gave no usable value: on Linux no `rss_bytes` for
+    /// a process whose main thread ended before its other threads; on macOS a failure of `proc_pidinfo`
+    /// that is neither a refusal nor an exit, or a CPU time that can't be converted.
+    Unavailable,
+}
 
 /// One process, as read at one moment.
 ///
@@ -56,11 +75,12 @@ pub struct Process {
     pub start_time: Duration,
     /// User plus system CPU time, threads that exited included. On macOS, Mach ticks converted with
     /// `mach_timebase_info` (125/3 ns a tick on Apple Silicon); on Linux, clock ticks
-    /// (`sysconf(_SC_CLK_TCK)`). `None` where the system refuses it: on macOS, another user's process
-    /// (unless running as root), and a zombie.
+    /// (`sysconf(_SC_CLK_TCK)`). `None` where the system gave none: `reading` says why.
     pub cpu_time: Option<Duration>,
-    /// Resident memory in bytes. `None` where `cpu_time` is.
+    /// Resident memory in bytes. `None` where the system gave none: `reading` says why.
     pub rss_bytes: Option<u64>,
+    /// Whether that is all of it, and if not, why: a zombie, a refusal, or no usable value.
+    pub reading: Reading,
     /// The short name: `comm` on Linux (at most 15 bytes), `pbi_name` on macOS (at most 32 bytes,
     /// `pbi_comm` when empty). Bytes that are not UTF-8 are replaced.
     pub command: String,
@@ -68,7 +88,8 @@ pub struct Process {
 
 /// Every process the caller can see, in pid order.
 ///
-/// On Linux a process hidden by `hidepid` or whose files the caller may not read is left out.
+/// On Linux a process hidden by `hidepid` or whose files the caller may not read is left out; ask
+/// [`process`] for its pid to tell it from one that is gone.
 pub fn snapshot() -> Result<Vec<Process>, Error> {
     #[cfg(target_os = "macos")]
     return darwin::snapshot();
@@ -78,8 +99,16 @@ pub fn snapshot() -> Result<Vec<Process>, Error> {
     return Err(Error::Unsupported);
 }
 
-/// One process, or `None` if no process has that pid (or it exited while being read). On Linux a
-/// thread id that is not its process's pid is `None` too.
+/// One process, or `None` if no process has that pid (or it exited while being read).
+///
+/// `None` too for pid 0, which is the kernel's, for a pid past `i32::MAX`, which is what a negative
+/// `pid_t` becomes when cast to `u32`, and on Linux for a thread id that is not its process's pid.
+/// If the pid is reused while it is read, the answer is the process that has it now; compare
+/// `start_time` to know whether it is the one you meant.
+///
+/// # Errors
+///
+/// [`Error::Refused`] on Linux for a process that exists but whose files are refused or hidden.
 pub fn process(pid: u32) -> Result<Option<Process>, Error> {
     #[cfg(target_os = "macos")]
     return darwin::process(pid);

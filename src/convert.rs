@@ -76,7 +76,7 @@ mod tests {
 
     #[test]
     fn conversions_never_panic_and_grow_with_ticks() {
-        // A small exhaustive sweep in place of proptest, which the template doesn't carry.
+        // A small exhaustive sweep; `props` below covers the whole range.
         let rates = [1_u64, 3, 100, 250, 1000, 1_000_000_007, u64::MAX];
         let ticks = [0_u64, 1, 2, 99, 100, 101, 1 << 31, 1 << 53, u64::MAX - 1, u64::MAX];
         for &hz in &rates {
@@ -90,6 +90,56 @@ mod tests {
             for pair in ticks.windows(2) {
                 let (a, b) = (mach_ticks(pair[0], numer, denom), mach_ticks(pair[1], numer, denom));
                 assert!(b.is_none() || a <= b, "{pair:?} at {numer}/{denom}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod props {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    /// `ticks * numer / denom` ns, the definition, in `u128` where `u64 * u32` can't overflow.
+    fn nanos(ticks: u64, numer: u64, denom: u64) -> u128 {
+        u128::from(ticks).checked_mul(u128::from(numer)).unwrap().checked_div(u128::from(denom)).unwrap()
+    }
+
+    proptest! {
+        #[test]
+        fn clock_ticks_is_the_exact_quotient_or_none(ticks: u64, hz in 1_u64..) {
+            let want = u128::from(ticks).checked_mul(NANOS_PER_SEC).unwrap().checked_div(u128::from(hz)).unwrap();
+            match clock_ticks(ticks, hz) {
+                Some(d) => prop_assert_eq!(d.as_nanos(), want),
+                None => prop_assert!(want > Duration::MAX.as_nanos()),
+            }
+        }
+
+        #[test]
+        fn mach_ticks_is_the_exact_quotient_or_none(ticks: u64, numer: u32, denom in 1_u32..) {
+            let want = nanos(ticks, u64::from(numer), u64::from(denom));
+            match mach_ticks(ticks, numer, denom) {
+                Some(d) => prop_assert_eq!(d.as_nanos(), want),
+                None => prop_assert!(want > Duration::MAX.as_nanos()),
+            }
+        }
+
+        #[test]
+        fn a_zero_rate_is_none(ticks: u64, numer: u32) {
+            prop_assert_eq!(clock_ticks(ticks, 0), None);
+            prop_assert_eq!(mach_ticks(ticks, numer, 0), None);
+        }
+
+        #[test]
+        fn more_ticks_never_give_less_time(a: u64, b: u64, hz: u64, numer: u32, denom: u32) {
+            let (lo, hi) = (a.min(b), a.max(b));
+            // None is past Duration::MAX: it stays None above.
+            if let Some(d) = clock_ticks(hi, hz) {
+                prop_assert!(clock_ticks(lo, hz).is_some_and(|l| l <= d));
+            }
+            if let Some(d) = mach_ticks(hi, numer, denom) {
+                prop_assert!(mach_ticks(lo, numer, denom).is_some_and(|l| l <= d));
             }
         }
     }

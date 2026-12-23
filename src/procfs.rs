@@ -258,7 +258,7 @@ mod tests {
 
     #[test]
     fn every_prefix_and_corruption_of_a_line_is_an_answer_not_a_panic() {
-        // In place of a property test (no proptest in the template): every truncation, and every
+        // Beside `props`, a fixed sweep: every truncation, and every
         // byte replaced by each of a few troublemakers.
         for end in 0..=BASH.len() {
             let _ = parse_stat(&BASH[..end]);
@@ -401,6 +401,125 @@ TracerPid:\t0\nUid:\t1000\t1001\t1002\t1003\nGid:\t1000\t1000\t1000\t1000\nVmRSS
         assert_eq!(number(b"18446744073709551616"), None);
         for bad in [&b""[..], b"-1", b"+1", b" 1", b"1a"] {
             assert_eq!(number(bad), None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod props {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    /// The fields `parse_stat` reads, as numbers.
+    #[derive(Debug, Clone)]
+    struct Fields {
+        pid: u32,
+        comm: String,
+        state: u8,
+        ppid: u32,
+        pgrp: u32,
+        utime: u64,
+        stime: u64,
+        threads: u64,
+        starttime: u64,
+        rss_pages: u64,
+    }
+
+    impl Fields {
+        /// A line in proc(5)'s order, 52 fields, with zeros where this crate doesn't read.
+        fn render(&self) -> Vec<u8> {
+            let mut out = format!("{} (", self.pid).into_bytes();
+            out.extend_from_slice(self.comm.as_bytes());
+            out.extend_from_slice(b") ");
+            for n in 3..=52_usize {
+                let field = match n {
+                    3 => char::from(self.state).to_string(),
+                    4 => self.ppid.to_string(),
+                    5 => self.pgrp.to_string(),
+                    14 => self.utime.to_string(),
+                    15 => self.stime.to_string(),
+                    20 => self.threads.to_string(),
+                    22 => self.starttime.to_string(),
+                    24 => self.rss_pages.to_string(),
+                    _ => "0".to_owned(),
+                };
+                out.extend_from_slice(field.as_bytes());
+                out.push(if n == 52 { b'\n' } else { b' ' });
+            }
+            out
+        }
+    }
+
+    fn fields() -> impl Strategy<Value = Fields> {
+        (
+            any::<u32>(),
+            // Any text: spaces, parentheses, newlines and digits included.
+            prop_oneof![any::<String>(), "[ ()a-z0-9\n]{0,24}"],
+            prop::sample::select(b"RSDZTtXIWPK".to_vec()),
+            (any::<u32>(), any::<u32>()),
+            (any::<u64>(), any::<u64>(), any::<u64>(), any::<u64>(), any::<u64>()),
+        )
+            .prop_map(|(pid, comm, state, (ppid, pgrp), (utime, stime, threads, starttime, rss_pages))| Fields {
+                pid,
+                comm,
+                state,
+                ppid,
+                pgrp,
+                utime,
+                stime,
+                threads,
+                starttime,
+                rss_pages,
+            })
+    }
+
+    proptest! {
+        #[test]
+        fn any_bytes_give_a_stat_or_an_error(raw in prop::collection::vec(any::<u8>(), 0..300)) {
+            let _ = parse_stat(&raw);
+        }
+
+        #[test]
+        fn any_bytes_give_a_status_or_an_error(raw in prop::collection::vec(any::<u8>(), 0..300)) {
+            let _ = parse_status(&raw);
+        }
+
+        #[test]
+        fn any_text_near_a_stat_line_gives_a_stat_or_an_error(
+            head in "[0-9 ]{0,4}", comm in "[ ()a-z]{0,8}", tail in "[0-9A-Za-z \n-]{0,80}",
+        ) {
+            let _ = parse_stat(format!("{head}({comm}){tail}").as_bytes());
+        }
+
+        #[test]
+        fn a_rendered_stat_line_reads_back(f in fields()) {
+            let got = parse_stat(&f.render()).unwrap();
+            prop_assert_eq!(got.pid, f.pid);
+            prop_assert_eq!(got.comm, f.comm);
+            prop_assert_eq!(got.state, f.state);
+            prop_assert_eq!((got.ppid, got.pgrp), (f.ppid, f.pgrp));
+            prop_assert_eq!((got.utime, got.stime), (f.utime, f.stime));
+            prop_assert_eq!(got.threads, f.threads);
+            prop_assert_eq!(got.starttime, f.starttime);
+            prop_assert_eq!(got.rss_pages, f.rss_pages);
+        }
+
+        #[test]
+        fn a_stat_line_cut_short_is_an_error_or_a_stat(f in fields(), keep: prop::sample::Index) {
+            let line = f.render();
+            let _ = parse_stat(&line[..keep.index(line.len())]);
+        }
+
+        #[test]
+        fn a_rendered_status_reads_back(
+            tgid: u32, uid: u32, others in (any::<u32>(), any::<u32>(), any::<u32>()),
+            before in "([A-Za-z]{1,6}:\t[a-z0-9 ]{0,8}\n){0,4}", after in "([A-Za-z]{1,6}:\t[a-z0-9 ]{0,8}\n){0,4}",
+        ) {
+            // A key the parser reads would be another line of its own: keep the filler off them.
+            prop_assume!(!before.contains("Tgid") && !before.contains("Uid") && !after.contains("Tgid") && !after.contains("Uid"));
+            let raw = format!("{before}Tgid:\t{tgid}\nUid:\t{uid}\t{}\t{}\t{}\n{after}", others.0, others.1, others.2);
+            prop_assert_eq!(parse_status(raw.as_bytes()).unwrap(), Status { tgid, uid });
         }
     }
 }

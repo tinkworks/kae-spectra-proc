@@ -303,3 +303,125 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod props {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    /// A record with each field at its offset over arbitrary filler.
+    #[derive(Debug, Clone)]
+    struct Fields {
+        filler: Vec<u8>,
+        pid: i32,
+        ppid: i32,
+        pgid: i32,
+        uid: u32,
+        start: (i64, i32),
+        comm: Vec<u8>,
+        state: u8,
+    }
+
+    impl Fields {
+        fn render(&self) -> Vec<u8> {
+            let mut r = self.filler.clone();
+            r[START_SEC..][..8].copy_from_slice(&self.start.0.to_ne_bytes());
+            r[START_USEC..][..4].copy_from_slice(&self.start.1.to_ne_bytes());
+            r[STAT] = self.state;
+            r[PID..][..4].copy_from_slice(&self.pid.to_ne_bytes());
+            r[COMM..][..COMM_LEN].fill(0);
+            r[COMM..][..self.comm.len()].copy_from_slice(&self.comm);
+            r[RUID..][..4].copy_from_slice(&self.uid.to_ne_bytes());
+            r[PPID..][..4].copy_from_slice(&self.ppid.to_ne_bytes());
+            r[PGID..][..4].copy_from_slice(&self.pgid.to_ne_bytes());
+            r
+        }
+    }
+
+    /// Valid ids and times: what a live kernel gives.
+    fn valid() -> impl Strategy<Value = Fields> {
+        (
+            prop::collection::vec(any::<u8>(), SIZE),
+            (0..=i32::MAX, 0..=i32::MAX, 0..=i32::MAX),
+            any::<u32>(),
+            (0..=i64::MAX, 0..=i32::MAX),
+            // `p_comm` up to its NUL: no NUL byte inside, at most 16 bytes.
+            prop::collection::vec(1_u8..=255, 0..COMM_LEN),
+            any::<u8>(),
+        )
+            .prop_map(|(filler, (pid, ppid, pgid), uid, start, comm, state)| Fields {
+                filler,
+                pid,
+                ppid,
+                pgid,
+                uid,
+                start,
+                comm,
+                state,
+            })
+    }
+
+    proptest! {
+        #[test]
+        fn any_bytes_give_rows_or_an_error(buf in prop::collection::vec(any::<u8>(), 0..SIZE * 2 + 8), pid: u32) {
+            let _ = parse(&buf);
+            let _ = one(&buf, pid);
+        }
+
+        #[test]
+        fn any_whole_records_give_rows_or_an_error(buf in prop::collection::vec(any::<u8>(), SIZE * 2), pid: u32) {
+            let _ = parse(&buf);
+            let _ = one(&buf[..SIZE], pid);
+        }
+
+        #[test]
+        fn a_partial_record_is_an_error(buf in prop::collection::vec(any::<u8>(), 1..SIZE * 3)) {
+            prop_assume!(buf.len() % SIZE != 0);
+            prop_assert!(parse(&buf).is_err());
+        }
+
+        #[test]
+        fn a_rendered_record_reads_back(f in valid()) {
+            let rows = parse(&f.render()).unwrap();
+            if f.pid == 0 {
+                prop_assert!(rows.is_empty());
+            } else {
+                prop_assert_eq!(rows.len(), 1);
+                let row = &rows[0];
+                prop_assert_eq!(i64::from(row.pid), i64::from(f.pid));
+                prop_assert_eq!(i64::from(row.ppid), i64::from(f.ppid));
+                prop_assert_eq!(i64::from(row.pgid), i64::from(f.pgid));
+                prop_assert_eq!(row.uid, f.uid);
+                prop_assert_eq!(i64::try_from(row.start_sec).unwrap(), f.start.0);
+                prop_assert_eq!(i64::from(row.start_usec), i64::from(f.start.1));
+                prop_assert_eq!(&row.comm, &String::from_utf8_lossy(&f.comm).into_owned());
+                prop_assert_eq!(row.zombie, f.state == ZOMBIE);
+            }
+        }
+
+        #[test]
+        fn a_negative_id_or_time_is_an_error(f in valid(), which in 0_usize..5, bad in i32::MIN..0) {
+            let mut r = f.render();
+            match which {
+                0 => r[PID..][..4].copy_from_slice(&bad.to_ne_bytes()),
+                1 => r[PPID..][..4].copy_from_slice(&bad.to_ne_bytes()),
+                2 => r[PGID..][..4].copy_from_slice(&bad.to_ne_bytes()),
+                3 => r[START_USEC..][..4].copy_from_slice(&bad.to_ne_bytes()),
+                _ => r[START_SEC..][..8].copy_from_slice(&i64::from(bad).to_ne_bytes()),
+            }
+            prop_assert!(parse(&r).is_err());
+        }
+
+        #[test]
+        fn one_answers_for_the_pid_asked(f in valid(), asked: u32) {
+            prop_assume!(f.pid != 0);
+            let got = one(&f.render(), asked);
+            if u32::try_from(f.pid).unwrap() == asked {
+                prop_assert_eq!(got.unwrap().map(|r| r.pid), Some(asked));
+            } else {
+                prop_assert!(got.is_err());
+            }
+        }
+    }
+}

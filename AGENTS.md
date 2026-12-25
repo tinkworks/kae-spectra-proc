@@ -29,8 +29,10 @@ cargo fmt --check && cargo lint && cargo t && cargo test --doc
 cargo clippy --all-targets --target x86_64-unknown-linux-gnu -- -D warnings  # on a Mac: the Linux glue
 ```
 
-CI runs on Linux only and lints the macOS glue with `--target aarch64-apple-darwin`; the live tests on
-macOS run where a change to `src/darwin.rs`, `src/sys.rs` or `src/kinfo.rs` is made, on a Mac.
+CI runs on Linux only and lints the macOS glue with `--target aarch64-apple-darwin`. `mek/pull-request.js` asks for
+the tests on Linux and on the owner's Mac; the Mac job is advisory, and has no answer while no Mac runner takes
+jobs. Unless mek's check shows it passed, run the tests on a Mac by hand for a change to `src/darwin.rs`,
+`src/sys.rs` or `src/kinfo.rs`.
 
 CI also runs `cargo deny`, repo-rules (`repo-rules.toml`), lock-rules, `cargo shear`, actionlint, zizmor,
 shellcheck and typos. `ci` is the one check to require. `ci/tools.txt` and `ci/tools.sha256` pin repo-rules and

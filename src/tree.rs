@@ -9,6 +9,24 @@ pub fn children(table: &[Process], pid: u32) -> Vec<&Process> {
     table.iter().filter(|p| p.ppid == pid && p.pid != pid).collect()
 }
 
+/// The processes above `pid`: its parent, the parent's parent and so on, nearest first, `pid` itself not
+/// included. It ends at a process whose parent is not in the table (one without a parent, or one left
+/// out of the snapshot), and at a loop, so each process appears once. Empty if `pid` is not in the table.
+pub fn ancestors(table: &[Process], pid: u32) -> Vec<&Process> {
+    let by_pid: HashMap<u32, &Process> = table.iter().map(|p| (p.pid, p)).collect();
+    let mut seen = HashSet::from([pid]);
+    let mut out = Vec::new();
+    let mut at = by_pid.get(&pid);
+    while let Some(parent) = at.and_then(|p| by_pid.get(&p.ppid)) {
+        if !seen.insert(parent.pid) {
+            break;
+        }
+        out.push(*parent);
+        at = Some(parent);
+    }
+    out
+}
+
 /// Every process below `pid`: its children, theirs and so on, nearest first, `pid` itself not
 /// included. Each process appears once, even if the table, read at no single instant, holds a loop.
 pub fn descendants(table: &[Process], pid: u32) -> Vec<&Process> {
@@ -81,6 +99,26 @@ mod tests {
         assert_eq!(pids(&descendants(&table(), 1)), [10, 20, 11, 12, 21, 13]);
         assert_eq!(pids(&descendants(&table(), 0)), [1, 10, 20, 11, 12, 21, 13]);
         assert_eq!(pids(&descendants(&table(), 99)), NONE);
+    }
+
+    #[test]
+    fn ancestors_go_up_to_the_root_nearest_first() {
+        assert_eq!(pids(&ancestors(&table(), 13)), [11, 10, 1]);
+        assert_eq!(pids(&ancestors(&table(), 20)), [1]);
+        assert_eq!(pids(&ancestors(&table(), 1)), NONE);
+        assert_eq!(pids(&ancestors(&table(), 99)), NONE);
+        // 30's parent was left out of the snapshot.
+        assert_eq!(pids(&ancestors(&[p(1, 0, 1), p(30, 29, 30), p(31, 30, 30)], 31)), [30]);
+    }
+
+    #[test]
+    fn ancestors_stop_at_a_loop() {
+        // 5 and 6 are each other's parent, 7 its own; 8 is below the loop, not in it.
+        let t = vec![p(5, 6, 5), p(6, 5, 5), p(7, 7, 7), p(8, 5, 5)];
+        assert_eq!(pids(&ancestors(&t, 5)), [6]);
+        assert_eq!(pids(&ancestors(&t, 6)), [5]);
+        assert_eq!(pids(&ancestors(&t, 7)), NONE);
+        assert_eq!(pids(&ancestors(&t, 8)), [5, 6]);
     }
 
     #[test]

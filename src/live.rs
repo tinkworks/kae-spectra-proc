@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::sys::{exists, own};
-use crate::{Process, Reading, children, descendants, group, process, snapshot};
+use crate::{Process, Reading, ancestors, children, descendants, group, process, snapshot};
 
 /// Calls `f` until it gives a value, yielding between tries; panics after `cap`.
 fn until<T>(what: &str, cap: Duration, mut f: impl FnMut() -> Option<T>) -> T {
@@ -134,6 +134,8 @@ fn a_child_and_its_child_are_descendants_and_one_group() {
     let below: Vec<u32> = descendants(&table, me).iter().map(|p| p.pid).collect();
     let at = |pid: u32| below.iter().position(|&p| p == pid).unwrap();
     assert!(at(shell) < at(inner.pid), "nearest first: {below:?}");
+    let above: Vec<u32> = ancestors(&table, inner.pid).iter().map(|p| p.pid).collect();
+    assert_eq!(above[..2], [shell, me], "nearest first: {above:?}");
     let mut members: Vec<u32> = group(&table, shell).iter().map(|p| p.pid).collect();
     members.sort_unstable();
     let mut expected = vec![shell, inner.pid];

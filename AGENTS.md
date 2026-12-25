@@ -48,7 +48,8 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 
 ## Map
 
-- `src/lib.rs`: `Process`, `Reading`, `snapshot`, `process`; `src/tree.rs`: `children`, `descendants`, `group`.
+- `src/lib.rs`: `Process`, `Reading`, `snapshot`, `process`; `src/tree.rs`: `ancestors`, `children`, `descendants`, `group`.
+- `src/rate.rs`: `cpu_rates`, CPU use between two snapshots.
 - `src/darwin.rs`, `src/linux.rs`: the table on each platform; `src/sys.rs`: the system calls.
 - `src/kinfo.rs`, `src/procfs.rs`, `src/convert.rs`: parsers and units.
 - `examples/snapshot_cost.rs`: what a snapshot and one `process(pid)` cost (README).

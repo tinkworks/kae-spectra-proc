@@ -13,12 +13,27 @@ let table = kae_spectra_proc::snapshot()?;               // every process, in pi
 let me = kae_spectra_proc::process(std::process::id())?; // one, or None
 let tree = kae_spectra_proc::descendants(&table, 4242);  // children, theirs, ..., nearest first
 let kids = kae_spectra_proc::children(&table, 4242);
+let line = kae_spectra_proc::ancestors(&table, 4242);    // its parent, the parent's parent, ...
 let job = kae_spectra_proc::group(&table, 4242);         // a process group
 ```
 
 A `Process` has `pid`, `ppid`, `pgid`, `uid` (real), `start_time`, `cpu_time` (user plus system),
 `rss_bytes`, `reading` (below) and `command` (the short name). `(pid, start_time)` names one process
 until the host reboots: pids are reused, the pair isn't.
+
+The CPU use of each process is its `cpu_time` in two snapshots over the wall time between them:
+
+```rust
+let (t0, before) = (Instant::now(), kae_spectra_proc::snapshot()?);
+// ... later ...
+let (t1, after) = (Instant::now(), kae_spectra_proc::snapshot()?);
+for (process, rate) in kae_spectra_proc::cpu_rates(&before, &after, t1 - t0) {
+    // Some(0.5): half of one CPU; more than 1.0: several threads.
+}
+```
+
+`cpu_rates` matches processes by `(pid, start_time)`. The rate is `None`, not 0, for a process that isn't in
+the first snapshot or whose `cpu_time` is `None` in either, when its `cpu_time` went down, and when no time passed.
 
 | | macOS | Linux |
 |---|---|---|
@@ -41,7 +56,7 @@ Where `cpu_time` or `rss_bytes` is `None`, `reading` says why:
 a process that exists but whose files Linux refuses or hides (`hidepid`), it gives `Err(Error::Refused)`.
 
 A process that exits and is reaped while the table is read is left out, not an error; so is, on Linux, one that
-`hidepid` hides or whose files are refused. A snapshot is not atomic, so `descendants` stops at a loop
+`hidepid` hides or whose files are refused. A snapshot is not atomic, so `ancestors` and `descendants` stop at a loop
 a reused pid can make.
 
 ## Cost

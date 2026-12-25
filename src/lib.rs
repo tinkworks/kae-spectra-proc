@@ -25,6 +25,7 @@ mod kinfo;
 mod linux;
 #[cfg(any(target_os = "linux", test))]
 mod procfs;
+mod rate;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod sys;
 mod tree;
@@ -32,7 +33,8 @@ mod tree;
 use std::time::Duration;
 
 pub use error::Error;
-pub use tree::{children, descendants, group};
+pub use rate::cpu_rates;
+pub use tree::{ancestors, children, descendants, group};
 
 /// How much of a process the system gave, and so why [`Process::cpu_time`] or [`Process::rss_bytes`] is
 /// `None`. Where either is, this is not [`Reading::Full`]. A process that is gone has no `Process`.
@@ -58,7 +60,7 @@ pub enum Reading {
 ///
 /// `(pid, start_time)` names a process for as long as the host stays up: a pid is reused, the pair is
 /// not. Built by [`snapshot`] and [`process`]; its fields are public so that tests can build their
-/// own tables for [`children`], [`descendants`] and [`group`].
+/// own tables for [`ancestors`], [`children`], [`descendants`], [`group`] and [`cpu_rates`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Process {
     /// The process id.

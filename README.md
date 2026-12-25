@@ -58,4 +58,13 @@ cargo run --release --example snapshot_cost 200
 not as root), so for many processes take a snapshot. Medians of seven runs of 20,000 calls on
 2026-12-22 at 18:47 UTC, same Mac and macOS, 1-minute load about 16; the command above prints them too.
 
-Linux has not been measured yet; the same command prints it there.
+One snapshot on Linux costs **10.9 ms of CPU** for 684 processes, about 16 µs each, and **0.88 ms** for 83, about
+11 µs each, all with CPU time and RSS. `process(pid)` costs about **11 µs**, for itself and for pid 1. Medians of five
+runs (9.5 to 11.4 ms of 300 snapshots, 0.74 to 0.98 ms of 1,000; `process(pid)` from the 83-process runs, 100,000
+calls each) on 2026-12-25 at 02:17 UTC, as root on a cloud VM with 4 virtual CPUs (Intel Xeon at 2.30 GHz),
+Ubuntu 24.04.5, Linux 6.18.44, 1-minute load under 1. The second command adds 600 idle processes:
+
+```bash
+cargo run --release --example snapshot_cost 1000
+bash -c 'for i in {1..600}; do sleep 45 & done; cargo run --release --example snapshot_cost 300; kill $(jobs -p)'
+```

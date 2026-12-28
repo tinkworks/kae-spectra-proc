@@ -49,6 +49,10 @@ showed of the children that are gone. A child its parent never waits for is in n
 | `reaped_cpu_time` | `proc_pid_rusage`'s `ri_child_user_time` + `ri_child_system_time`, Mach ticks | `cutime` + `cstime` of `stat`, clock ticks |
 | `command` | `pbi_name` (32 bytes), else `p_comm` (16) | `comm` (15) |
 
+On macOS `reaped_cpu_time` has two surprises, seen on 27.3.1. It starts again at 0 when the process calls `exec`, as a shell
+does for the last command of a wrapper script, and what it had is lost: subtract with `saturating_sub`. And a
+child of a process that ignores `SIGCHLD` is in it twice; on Linux it isn't in it at all.
+
 Where `cpu_time`, `reaped_cpu_time` or `rss_bytes` is `None`, `reading` says why:
 
 | | macOS | Linux |

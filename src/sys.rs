@@ -92,6 +92,23 @@ mod darwin {
         Ok(unsafe { info.assume_init() })
     }
 
+    /// The user and system CPU time, in Mach ticks, of the ended children `pid` waited for, and of theirs
+    /// (`proc_pid_rusage`, `RUSAGE_INFO_V1`). `None` when the call fails, as for a zombie, a process that is
+    /// gone or another user's.
+    pub(crate) fn reaped_ticks(pid: c_int) -> Option<(u64, u64)> {
+        let mut info = MaybeUninit::<libc::rusage_info_v1>::zeroed();
+        // SAFETY: `info` is a zeroed, writable `rusage_info_v1`, the struct flavor RUSAGE_INFO_V1 fills. The
+        // `rusage_info_t *` parameter is the buffer itself, cast (<libproc.h>), not a pointer to one.
+        let rc = unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V1, info.as_mut_ptr().cast::<libc::rusage_info_t>()) };
+        if rc != 0 {
+            return None;
+        }
+        // SAFETY: the call succeeded and filled the struct, which is integers, for which any bit pattern
+        // is valid.
+        let info = unsafe { info.assume_init() };
+        Some((info.ri_child_user_time, info.ri_child_system_time))
+    }
+
     /// `mach_timebase_info_data_t`. libc deprecates its own copy for the `mach2` crate.
     #[repr(C)]
     struct MachTimebaseInfo {
@@ -171,9 +188,18 @@ pub(crate) mod own {
 
     /// User plus system CPU time of this process (`getrusage(RUSAGE_SELF)`).
     pub(crate) fn cpu_time() -> Duration {
+        usage(libc::RUSAGE_SELF)
+    }
+
+    /// That of the ended children it waited for, and of theirs (`getrusage(RUSAGE_CHILDREN)`).
+    pub(crate) fn reaped_cpu_time() -> Duration {
+        usage(libc::RUSAGE_CHILDREN)
+    }
+
+    fn usage(who: libc::c_int) -> Duration {
         let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
         // SAFETY: `usage` is a zeroed, writable rusage, the struct getrusage fills.
-        let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
+        let rc = unsafe { libc::getrusage(who, usage.as_mut_ptr()) };
         assert_eq!(rc, 0, "getrusage");
         // SAFETY: getrusage succeeded and filled the struct, which holds only integers.
         let usage = unsafe { usage.assume_init() };

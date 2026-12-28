@@ -55,6 +55,7 @@ mod tests {
             uid: 501,
             start_time: Duration::from_secs(start_secs),
             cpu_time: cpu_ms.map(Duration::from_millis),
+            reaped_cpu_time: None,
             rss_bytes: None,
             reading: Reading::Unavailable,
             command: format!("p{pid}"),

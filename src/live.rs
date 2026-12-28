@@ -75,6 +75,22 @@ fn cpu_time_grows_with_work_and_matches_getrusage() {
     assert!((0.5..2.0).contains(&(ours / theirs)), "table said {ours} s, getrusage {theirs} s");
 }
 
+#[test]
+fn the_cpu_time_of_ended_children_and_theirs_matches_getrusage() {
+    // Each round, a shell that only waits for a second one, which does the work and ends.
+    let script = "/bin/sh -c 'i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done'; :";
+    let first = own::reaped_cpu_time();
+    until("300 ms of children's CPU", Duration::from_secs(20), || {
+        assert!(Command::new("/bin/sh").args(["-c", script]).status().expect("start /bin/sh").success());
+        (own::reaped_cpu_time().saturating_sub(first) >= Duration::from_millis(300)).then_some(())
+    });
+    // Other tests of this process may wait for children too, so ours is read between two of theirs. Linux
+    // counts in clock ticks.
+    let tick = Duration::from_millis(20);
+    let (low, ours, high) = (own::reaped_cpu_time(), me().reaped_cpu_time.unwrap(), own::reaped_cpu_time());
+    assert!(low <= ours + tick && ours <= high + tick, "table said {ours:?}, getrusage {low:?} then {high:?}");
+}
+
 /// A shell in its own process group with a second shell below it, killed (the whole group) on drop.
 ///
 /// The second one waits for a line on the first one's stdin, a pipe this process holds: if this process
@@ -159,7 +175,7 @@ fn a_zombie_says_so_until_it_is_reaped() {
     // On macOS the task info gave the first start time and the record this one.
     assert_eq!((zombie.pid, zombie.ppid, zombie.start_time), (pid, std::process::id(), running.start_time));
     if cfg!(target_os = "macos") {
-        assert_eq!((zombie.cpu_time, zombie.rss_bytes), (None, None));
+        assert_eq!((zombie.cpu_time, zombie.reaped_cpu_time, zombie.rss_bytes), (None, None, None));
     } else {
         assert_eq!((zombie.cpu_time.is_some(), zombie.rss_bytes), (true, Some(0)));
     }
@@ -237,6 +253,6 @@ fn pid_1_is_read_or_refused_as_its_files_are() {
 #[test]
 fn a_number_is_missing_only_with_a_reason() {
     for p in snapshot().unwrap() {
-        assert!(p.reading != Reading::Full || (p.cpu_time.is_some() && p.rss_bytes.is_some()), "{p:?}");
+        assert!(p.reading != Reading::Full || (p.cpu_time.is_some() && p.reaped_cpu_time.is_some() && p.rss_bytes.is_some()), "{p:?}");
     }
 }

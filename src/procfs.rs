@@ -19,6 +19,10 @@ pub(crate) struct Stat {
     pub(crate) utime: u64,
     /// Clock ticks in kernel mode.
     pub(crate) stime: u64,
+    /// Clock ticks in user mode of the children it waited for, and of theirs.
+    pub(crate) cutime: u64,
+    /// The same in kernel mode.
+    pub(crate) cstime: u64,
     /// Threads, an ended main thread included.
     pub(crate) threads: u64,
     /// Clock ticks after boot when the process started.
@@ -96,6 +100,9 @@ pub(crate) fn look(pid: u32, units: Units, mut file: impl FnMut(&'static str) ->
         cpu_time: Some(
             stat.utime.checked_add(stat.stime).and_then(ticks).ok_or_else(|| parse_error("stat", "utime + stime out of range"))?,
         ),
+        reaped_cpu_time: Some(
+            stat.cutime.checked_add(stat.cstime).and_then(ticks).ok_or_else(|| parse_error("stat", "cutime + cstime out of range"))?,
+        ),
         rss_bytes,
         reading,
         command: stat.comm,
@@ -149,6 +156,8 @@ pub(crate) fn parse_stat(raw: &[u8]) -> Result<Stat, &'static str> {
         pgrp: small(5, "pgrp is not a number")?,
         utime: field(14, "utime is not a number")?,
         stime: field(15, "stime is not a number")?,
+        cutime: field(16, "cutime is not a number")?,
+        cstime: field(17, "cstime is not a number")?,
         threads: field(20, "num_threads is not a number")?,
         starttime: field(22, "starttime is not a number")?,
         rss_pages: field(24, "rss is not a number")?,
@@ -206,6 +215,8 @@ mod tests {
                 pgrp: 4242,
                 utime: 37,
                 stime: 12,
+                cutime: 5,
+                cstime: 3,
                 threads: 1,
                 starttime: 98765,
                 rss_pages: 1350
@@ -333,6 +344,7 @@ TracerPid:\t0\nUid:\t1000\t1001\t1002\t1003\nGid:\t1000\t1000\t1000\t1000\nVmRSS
         let p = seen(BASH);
         assert_eq!((p.pid, p.ppid, p.pgid, p.uid, p.command.as_str()), (4242, 4100, 4242, 1000, "bash"));
         assert_eq!((p.start_time.as_millis(), p.cpu_time.unwrap().as_millis()), (987_650, 490));
+        assert_eq!(p.reaped_cpu_time.unwrap().as_millis(), 80);
         assert_eq!((p.rss_bytes, p.reading), (Some(1350 * 4096), Reading::Full));
     }
 
@@ -349,6 +361,7 @@ TracerPid:\t0\nUid:\t1000\t1001\t1002\t1003\nGid:\t1000\t1000\t1000\t1000\nVmRSS
         for state in ["Z", "X", "x"] {
             let p = seen(&ended(state, 1));
             assert_eq!((p.reading, p.cpu_time.unwrap().as_millis(), p.rss_bytes), (Reading::Zombie, 490, Some(0)), "{state}");
+            assert_eq!(p.reaped_cpu_time.unwrap().as_millis(), 80, "{state}");
         }
     }
 
@@ -370,6 +383,8 @@ TracerPid:\t0\nUid:\t1000\t1001\t1002\t1003\nGid:\t1000\t1000\t1000\t1000\nVmRSS
         }
         assert!(matches!(look_at(Err(errno(libc::EIO)), Ok(STATUS)), Err(Error::Read { pid: 4242, file: "stat", .. })));
         assert!(matches!(look_at(Ok(b"4242 (sh"), Ok(STATUS)), Err(Error::Parse { pid: 4242, file: "stat", .. })));
+        let huge = String::from_utf8(BASH.to_vec()).unwrap().replace(" 37 12 5 3 ", &format!(" 37 12 {} 3 ", u64::MAX));
+        assert!(matches!(look_at(Ok(huge.as_bytes()), Ok(STATUS)), Err(Error::Parse { reason: "cutime + cstime out of range", .. })));
         let thread = String::from_utf8(STATUS.to_vec()).unwrap().replace("Tgid:\t4242", "Tgid:\t4100");
         assert!(matches!(look_at(Ok(BASH), Ok(thread.as_bytes())), Ok(Look::Thread)));
     }
@@ -421,6 +436,8 @@ mod props {
         pgrp: u32,
         utime: u64,
         stime: u64,
+        cutime: u64,
+        cstime: u64,
         threads: u64,
         starttime: u64,
         rss_pages: u64,
@@ -439,6 +456,8 @@ mod props {
                     5 => self.pgrp.to_string(),
                     14 => self.utime.to_string(),
                     15 => self.stime.to_string(),
+                    16 => self.cutime.to_string(),
+                    17 => self.cstime.to_string(),
                     20 => self.threads.to_string(),
                     22 => self.starttime.to_string(),
                     24 => self.rss_pages.to_string(),
@@ -458,9 +477,10 @@ mod props {
             prop_oneof![any::<String>(), "[ ()a-z0-9\n]{0,24}"],
             prop::sample::select(b"RSDZTtXIWPK".to_vec()),
             (any::<u32>(), any::<u32>()),
+            (any::<u64>(), any::<u64>()),
             (any::<u64>(), any::<u64>(), any::<u64>(), any::<u64>(), any::<u64>()),
         )
-            .prop_map(|(pid, comm, state, (ppid, pgrp), (utime, stime, threads, starttime, rss_pages))| Fields {
+            .prop_map(|(pid, comm, state, (ppid, pgrp), (cutime, cstime), (utime, stime, threads, starttime, rss_pages))| Fields {
                 pid,
                 comm,
                 state,
@@ -468,6 +488,8 @@ mod props {
                 pgrp,
                 utime,
                 stime,
+                cutime,
+                cstime,
                 threads,
                 starttime,
                 rss_pages,
@@ -500,6 +522,7 @@ mod props {
             prop_assert_eq!(got.state, f.state);
             prop_assert_eq!((got.ppid, got.pgrp), (f.ppid, f.pgrp));
             prop_assert_eq!((got.utime, got.stime), (f.utime, f.stime));
+            prop_assert_eq!((got.cutime, got.cstime), (f.cutime, f.cstime));
             prop_assert_eq!(got.threads, f.threads);
             prop_assert_eq!(got.starttime, f.starttime);
             prop_assert_eq!(got.rss_pages, f.rss_pages);

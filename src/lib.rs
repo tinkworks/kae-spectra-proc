@@ -36,23 +36,25 @@ pub use error::Error;
 pub use rate::cpu_rates;
 pub use tree::{ancestors, children, descendants, group};
 
-/// How much of a process the system gave, and so why [`Process::cpu_time`] or [`Process::rss_bytes`] is
-/// `None`. Where either is, this is not [`Reading::Full`]. A process that is gone has no `Process`.
+/// How much of a process the system gave, and so why [`Process::cpu_time`], [`Process::reaped_cpu_time`] or
+/// [`Process::rss_bytes`] is `None`. Where any is, this is not [`Reading::Full`]. A process that is gone has
+/// no `Process`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Reading {
     /// Everything.
     Full,
     /// The process has exited, or is exiting, and stays in the table until its parent waits for it. On
-    /// macOS `cpu_time` and `rss_bytes` are `None`; on Linux they are there: its last CPU time, and 0 bytes.
+    /// macOS the CPU times and `rss_bytes` are `None`; on Linux they are there: its last CPU times, and 0 bytes.
     Zombie,
-    /// It runs, but the system refuses the caller its `cpu_time` and `rss_bytes`: on macOS, for another
+    /// It runs, but the system refuses the caller its CPU times and `rss_bytes`: on macOS, for another
     /// user's process unless the caller is root. Asking again gives the same while both keep their user.
     /// Never on Linux: see [`Error::Refused`].
     Refused,
     /// It runs and nothing was refused, but the system gave no usable value: on Linux no `rss_bytes` for
     /// a process whose main thread ended before its other threads; on macOS a failure of `proc_pidinfo`
-    /// that is neither a refusal nor an exit, or a CPU time that can't be converted.
+    /// that is neither a refusal nor an exit, a CPU time that can't be converted, or no `reaped_cpu_time`
+    /// alone, as for a process that exits between the two calls.
     Unavailable,
 }
 
@@ -79,6 +81,12 @@ pub struct Process {
     /// `mach_timebase_info` (125/3 ns a tick on Apple Silicon); on Linux, clock ticks
     /// (`sysconf(_SC_CLK_TCK)`). `None` where the system gave none: `reading` says why.
     pub cpu_time: Option<Duration>,
+    /// User plus system CPU time of its children that have ended and that it waited for, and of theirs,
+    /// from the same clock as `cpu_time`: all that is left of a process that ran between two snapshots. When
+    /// it waits for a child, everything that child used is added at once, what earlier snapshots
+    /// showed as the child's `cpu_time` included. A child it doesn't wait for is never in it: one that
+    /// outlives it, or any while it ignores `SIGCHLD`. `None` where the system gave none: `reading` says why.
+    pub reaped_cpu_time: Option<Duration>,
     /// Resident memory in bytes. `None` where the system gave none: `reading` says why.
     pub rss_bytes: Option<u64>,
     /// Whether that is all of it, and if not, why: a zombie, a refusal, or no usable value.

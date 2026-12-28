@@ -67,6 +67,7 @@ mod tests {
             uid: 501,
             start_time: Duration::from_secs(u64::from(id)),
             cpu_time: None,
+            reaped_cpu_time: None,
             rss_bytes: None,
             reading: crate::Reading::Unavailable,
             command: format!("p{id}"),

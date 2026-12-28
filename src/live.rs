@@ -1,7 +1,7 @@
 //! Live tests: the table read on this host, checked against what libc says about this process and
 //! against children it starts.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -89,6 +89,30 @@ fn the_cpu_time_of_ended_children_and_theirs_matches_getrusage() {
     let tick = Duration::from_millis(20);
     let (low, ours, high) = (own::reaped_cpu_time(), me().reaped_cpu_time.unwrap(), own::reaped_cpu_time());
     assert!(low <= ours + tick && ours <= high + tick, "table said {ours:?}, getrusage {low:?} then {high:?}");
+}
+
+/// `exec` keeps the pid, the start time and the CPU time. On macOS alone it drops that of the ended children.
+#[test]
+fn exec_keeps_the_cpu_time_of_ended_children_on_linux_and_drops_it_on_macos() {
+    // The shell that is told a line replaces itself with one that waits for another.
+    let work = "/bin/sh -c 'i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done'";
+    let script = format!("{work}; read line; exec /bin/sh -c 'echo; read line'");
+    let mut shell =
+        Command::new("/bin/sh").args(["-c", &script]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("start /bin/sh");
+    let read = || process(shell.id()).unwrap().expect("it waits for a line");
+    let before =
+        until("its child's CPU time", Duration::from_secs(20), || Some(read()).filter(|p| p.reaped_cpu_time > Some(Duration::ZERO)));
+    let mut stdin = shell.stdin.take().expect("stdin is a pipe");
+    let mut out = BufReader::new(shell.stdout.take().expect("stdout is a pipe"));
+    writeln!(stdin, "go").expect("tell it");
+    out.read_line(&mut String::new()).expect("the new shell says it is there");
+    let after = process(shell.id()).unwrap().expect("it waits for a line");
+    drop(stdin);
+    shell.wait().unwrap();
+    assert_eq!((after.pid, after.start_time), (before.pid, before.start_time));
+    assert!(after.cpu_time >= before.cpu_time, "{before:?} then {after:?}");
+    let kept = if cfg!(target_os = "macos") { Some(Duration::ZERO) } else { before.reaped_cpu_time };
+    assert_eq!(after.reaped_cpu_time, kept);
 }
 
 /// A shell in its own process group with a second shell below it, killed (the whole group) on drop.

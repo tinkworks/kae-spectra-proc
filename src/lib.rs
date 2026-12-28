@@ -54,7 +54,7 @@ pub enum Reading {
     /// It runs and nothing was refused, but the system gave no usable value: on Linux no `rss_bytes` for
     /// a process whose main thread ended before its other threads; on macOS a failure of `proc_pidinfo`
     /// that is neither a refusal nor an exit, a CPU time that can't be converted, or no `reaped_cpu_time`
-    /// alone, as for a process that exits between the two calls.
+    /// alone, as for a process that exits and is waited for between the two calls.
     Unavailable,
 }
 
@@ -84,8 +84,14 @@ pub struct Process {
     /// User plus system CPU time of its children that have ended and that it waited for, and of theirs,
     /// from the same clock as `cpu_time`: all that is left of a process that ran between two snapshots. When
     /// it waits for a child, everything that child used is added at once, what earlier snapshots
-    /// showed as the child's `cpu_time` included. A child it doesn't wait for is never in it: one that
-    /// outlives it, or any while it ignores `SIGCHLD`. `None` where the system gave none: `reading` says why.
+    /// showed as the child's `cpu_time` and `reaped_cpu_time` included. A child that outlives it is never in it.
+    ///
+    /// The kernels differ in two cases. While it ignores `SIGCHLD`, a child that ends is not in it on Linux, and
+    /// is in it twice on macOS. When it calls `exec`, macOS starts it again at 0, with the same
+    /// `start_time` and `cpu_time`, and what it had is in no process's from then on: a later value can be less
+    /// than an earlier one, so subtract with `checked_sub` or `saturating_sub`.
+    ///
+    /// `None` where the system gave none: `reading` says why.
     pub reaped_cpu_time: Option<Duration>,
     /// Resident memory in bytes. `None` where the system gave none: `reading` says why.
     pub rss_bytes: Option<u64>,

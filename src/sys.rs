@@ -93,8 +93,8 @@ mod darwin {
     }
 
     /// The user and system CPU time, in Mach ticks, of the ended children `pid` waited for, and of theirs
-    /// (`proc_pid_rusage`, `RUSAGE_INFO_V1`). `None` when the call fails, as for a zombie, a process that is
-    /// gone or another user's.
+    /// (`proc_pid_rusage`, `RUSAGE_INFO_V1`). `None` when the call fails, as for a process that is gone or
+    /// another user's; a zombie's are still there.
     pub(crate) fn reaped_ticks(pid: c_int) -> Option<(u64, u64)> {
         let mut info = MaybeUninit::<libc::rusage_info_v1>::zeroed();
         // SAFETY: `info` is a zeroed, writable `rusage_info_v1`, the struct flavor RUSAGE_INFO_V1 fills. The

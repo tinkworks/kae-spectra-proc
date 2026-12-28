@@ -38,7 +38,8 @@ the first snapshot or whose `cpu_time` is `None` in either, when its `cpu_time` 
 A process that starts and ends between two snapshots is in neither. What it used is in its parent's
 `reaped_cpu_time`: the CPU time of the children that ended and that it waited for, and of theirs. All of a child's time is
 added at once when its parent waits, so to add it to the rates above, take off what the first snapshot already
-showed of the children that are gone. A child its parent never waits for is in no one's.
+showed of the children that are gone. An orphan's time goes to the process that adopts it (pid 1 or a subreaper),
+once that one waits for it. A child that no process waits for is in no one's.
 
 | | macOS | Linux |
 |---|---|---|

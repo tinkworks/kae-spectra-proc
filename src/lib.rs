@@ -113,9 +113,10 @@ pub fn snapshot() -> Result<Vec<Process>, Error> {
 ///
 /// `None` too for pid 0, which is the kernel's, for a pid past `i32::MAX`, which is what a negative
 /// `pid_t` becomes when cast to `u32`, and on Linux for a thread id that is not its process's pid.
-/// If the pid is reused while it is read, the answer on macOS is the process that has it now; on Linux,
-/// where `stat` and then `status` are read, it can be the process before with the `uid` of the new one.
-/// Compare `start_time` to know whether it is the one you meant.
+/// If the pid is reused while it is read, the answer on macOS is the process that has it now, or, as
+/// `reaped_cpu_time` is read last by a call of its own, the process before with the `reaped_cpu_time` of the
+/// new one; on Linux, where `stat` and then `status` are read, it can be the process before with the `uid`
+/// of the new one. Compare `start_time` to know whether it is the one you meant; it doesn't show such a mix.
 ///
 /// # Errors
 ///

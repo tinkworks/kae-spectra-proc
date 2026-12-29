@@ -94,8 +94,9 @@ fn the_cpu_time_of_ended_children_and_theirs_matches_getrusage() {
 /// `exec` keeps the pid, the start time and the CPU time. On macOS alone it drops that of the ended children.
 #[test]
 fn exec_keeps_the_cpu_time_of_ended_children_on_linux_and_drops_it_on_macos() {
-    // The shell that is told a line replaces itself with one that waits for another.
-    let work = "/bin/sh -c 'i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done'";
+    // The shell that is told a line replaces itself with one that waits for another. Its child works once, so
+    // for much longer than a clock tick: Linux rounds user and system time down to 10 ms each.
+    let work = "/bin/sh -c 'i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done'";
     let script = format!("{work}; read line; exec /bin/sh -c 'echo; read line'");
     let mut shell =
         Command::new("/bin/sh").args(["-c", &script]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().expect("start /bin/sh");

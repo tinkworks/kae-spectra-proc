@@ -35,9 +35,10 @@ jobs. Unless mek's check shows it passed, run the tests on a Mac by hand for a c
 `src/sys.rs` or `src/kinfo.rs`.
 
 CI also runs `cargo deny`, repo-rules (`repo-rules.toml`), lock-rules, `cargo shear`, actionlint, zizmor,
-shellcheck and typos. `ci` is the one check to require. `ci/tools.txt` and `ci/tools.sha256` pin repo-rules and
-lock-rules, released binaries that `scripts/pinned-binary.sh` downloads and checks; they are copied from the
-template, so a bump is made there and copied out, never here.
+shellcheck and typos, and on a pull request nagz: clippy's lints on what the change adds, advisory (clippy
+decides). `ci` is the one check to require. `ci/tools.txt` and `ci/tools.sha256` pin repo-rules, lock-rules,
+nagz and release-plan, released binaries that `scripts/pinned-binary.sh` downloads and checks; they are copied
+from the template, so a bump is made there and copied out, never here.
 
 ## Main is red
 

@@ -34,6 +34,9 @@ the tests on Linux and on the owner's Mac; the Mac job is advisory, and has no a
 jobs. Unless mek's check shows it passed, run the tests on a Mac by hand for a change to `src/darwin.rs`,
 `src/sys.rs` or `src/kinfo.rs`.
 
+The library is built with the Rust in `rust-toolchain.toml` and promises an older one, `rust-version`, for apps on Rune's
+version. CI compiles it with that one too (`cargo +1.99.1 check`): use nothing newer.
+
 CI also runs `cargo deny`, repo-rules (`repo-rules.toml`), lock-rules, `cargo shear`, actionlint, zizmor,
 shellcheck and typos, and on a pull request nagz: clippy's lints on what the change adds, advisory (clippy
 decides). `ci` is the one check to require. `ci/tools.txt` and `ci/tools.sha256` pin repo-rules, lock-rules,
